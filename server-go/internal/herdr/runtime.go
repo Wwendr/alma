@@ -411,6 +411,14 @@ func NewRuntime(o RuntimeOptions) *Runtime {
 		r.o.TranscriptPath = r.transcriptPath
 	}
 	r.Calls = &SleepCalls{Router: r.Router, Asleep: r.Sleep, Kick: r.Hub.Kick, LastUsed: r.Use.SetLastUsed, Now: r.o.Now, WakeShell: r.wakeShell, Notice: r.sleepNotice, SessionOf: r.heldAgySession, MachinePs: r.machinePs}
+	if r.CoreSource != nil {
+		r.Calls.PaneAccount = func(paneID string) AgentAccount {
+			if !isCoreID(paneID) {
+				return AgentAccount{}
+			}
+			return r.CoreSource.PaneAccount(paneID)
+		}
+	}
 	r.Calls.Prompted = func(pane, text string) {
 		if p := r.PaneSession(pane); p != nil && p.Val("agent") == "agy" {
 			r.agyQueue.prompted(pane, text, r.o.Now())
