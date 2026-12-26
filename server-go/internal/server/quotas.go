@@ -13,7 +13,7 @@ import (
 func (s *Server) quotas(claude *claudesub.Service, acp *acproutes.Service) *quotas.Service {
 	home := func() string { h, _ := os.UserHomeDir(); return h }
 	return &quotas.Service{Sources: []quotas.Source{
-		quotas.Claude(home, claude.IsAuthenticated, claude.Quota),
+		quotas.ClaudeAccounts(home, herdrtranscript.AccountClaudeDirs, claude.IsAuthenticated, claude.Quota),
 		quotas.Codex(func() []string {
 			return herdrtranscript.CodexHomes(home(), home(), os.Getenv("CODEX_HOME"), herdrtranscript.SeenCodexHomes())
 		}, acp.ReadCodexLimits),

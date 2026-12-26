@@ -249,6 +249,50 @@ func TestClaudeAsksTheVendorOnlyWhenItMust(t *testing.T) {
 	}
 }
 
+func claudeConfFor(email string, at time.Time, used float64) string {
+	b, _ := json.Marshal(map[string]any{
+		"oauthAccount": map[string]any{"emailAddress": email, "organizationRole": "admin"},
+		"cachedUsageUtilization": map[string]any{"fetchedAtMs": at.UnixMilli(), "utilization": map[string]any{
+			"five_hour": map[string]any{"utilization": used, "resets_at": "2099-01-01T00:00:00.123456+00:00"},
+			"seven_day": map[string]any{"utilization": 61, "resets_at": "2099-01-03T00:00:00+00:00"},
+		}}})
+	return string(b)
+}
+
+func TestClaudeAccountsReadsExtraDirsLocally(t *testing.T) {
+	home, dirA, dirB, dirDup := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	now := time.Now()
+	write(t, filepath.Join(dirA, ".claude.json"), claudeConfFor("a@example.com", now.Add(-time.Minute), 12), now)
+	write(t, filepath.Join(dirB, ".claude.json"), claudeConfFor("b@example.com", now.Add(-2*time.Hour), 55), now.Add(-2*time.Hour))
+	write(t, filepath.Join(dirDup, ".claude.json"), claudeConfFor("A@example.com", now.Add(-3*time.Hour), 99), now.Add(-3*time.Hour))
+
+	asked := 0
+	src := ClaudeAccounts(
+		func() string { return home },
+		func() []string { return []string{dirA, dirB, dirDup, filepath.Join(home, "missing")} },
+		func() bool { return false },
+		func(context.Context) *jsonx.Object {
+			asked++
+			return nil
+		},
+	)
+	for _, refresh := range []bool{false, true} {
+		got, ok := src.Read(context.Background(), refresh)
+		if !ok || len(got) != 2 || asked != 0 {
+			t.Fatalf("refresh=%v: ok=%v asked=%d got=%+v", refresh, ok, asked, got)
+		}
+		if got[0].Account != "a@example.com" || got[0].Windows[0].Used != 12 || got[0].AsOf != "" {
+			t.Errorf("account A: %+v", got[0])
+		}
+		if got[1].Account != "b@example.com" || got[1].Windows[0].Used != 55 || got[1].AsOf == "" {
+			t.Errorf("account B: %+v", got[1])
+		}
+	}
+	if src.Due(now.Add(time.Minute)) || !src.Due(now.Add(-time.Minute)) {
+		t.Error("Due should track extra Claude account files")
+	}
+}
+
 // TestAgySignedInHasNoTokenFile: agy keeps its login in the system's keyring,
 // and a row that waited for the token file was shown on hardly any computer
 // (X: @Coffee12s).

@@ -290,56 +290,143 @@ const (
 	claudeInUse = 24 * time.Hour
 )
 
-// Claude reads the Claude Pro/Max login: what Claude Code noted of it when
-// that is fresh, else what the vendor answers live. The vendor is asked only
-// when Claude Code is signed in and was used since the last read, or when
+// Claude reads the default Claude Pro/Max login: what Claude Code noted of it
+// when that is fresh, else what the vendor answers live. The vendor is asked
+// only when Claude Code is signed in and was used since the last read, or when
 // the person wants new numbers.
 func Claude(home func() string, signedIn func() bool, live func(ctx context.Context) *jsonx.Object) Source {
+	return ClaudeAccounts(home, nil, signedIn, live)
+}
+
+// ClaudeAccounts reads the default Claude login and any further Claude
+// AgentAccount folders from extraDirs. Extra folders are read strictly from
+// their local <dir>/.claude.json cache (never via live), because live uses the
+// default login's credentials and global network rather than each account's
+// own credentials and proxy.
+func ClaudeAccounts(home func() string, extraDirs func() []string, signedIn func() bool, live func(ctx context.Context) *jsonx.Object) Source {
 	path := func() string { return filepath.Join(home(), ".claude.json") }
+	extra := func() []string {
+		if extraDirs == nil {
+			return nil
+		}
+		return extraDirs()
+	}
 	return Source{
 		Name: "claude", Every: claudeEvery,
-		Due: func(last time.Time) bool { return modTime(path()).After(last) },
+		Due: func(last time.Time) bool {
+			if modTime(path()).After(last) {
+				return true
+			}
+			for _, dir := range extra() {
+				if dir != "" && modTime(filepath.Join(dir, ".claude.json")).After(last) {
+					return true
+				}
+			}
+			return false
+		},
 		Read: func(ctx context.Context, refresh bool) ([]Account, bool) {
-			data, _ := os.ReadFile(path())
-			v, _ := jsonx.Parse(data)
-			conf := obj(v)
-			var login *jsonx.Object
-			if conf != nil {
-				login = obj(conf.Val("oauthAccount"))
+			var out []Account
+			def, hasDef, ok := readDefaultClaude(ctx, path(), signedIn, live, refresh)
+			if hasDef {
+				out = append(out, def)
 			}
-			if login == nil && !signedIn() {
-				return nil, true
-			}
-			a := Account{Provider: "claude", Name: "Claude Code", own: true, Account: text(login, "emailAddress")}
-			noted, at := claudeNoted(conf)
-			if !refresh && len(noted) > 0 && time.Since(at) < claudeFresh {
-				a.Windows = noted
-				return []Account{a}, true
-			}
-			var q *jsonx.Object
-			if refresh || time.Since(modTime(path())) < claudeInUse {
-				q = live(ctx)
-			}
-			for _, k := range [][2]string{{"fiveHour", "5 hours"}, {"sevenDay", "7 days"}, {"sevenDayOpus", "7 days · Opus"}, {"sevenDaySonnet", "7 days · Sonnet"}} {
-				var w *jsonx.Object
-				if q != nil {
-					w = obj(q.Val(k[0]))
+			seenDir := map[string]bool{filepath.Clean(home()): true}
+			for _, dir := range extra() {
+				if dir == "" {
+					continue
 				}
-				if used, ok := num(w, "utilization"); ok {
-					a.Windows = append(a.Windows, Window{Name: k[1], Used: used, ResetsAt: text(w, "resetsAt")})
+				clean := filepath.Clean(dir)
+				if seenDir[clean] {
+					continue
 				}
+				seenDir[clean] = true
+				a, found := readExtraClaude(clean)
+				if !found || claudeDuplicate(out, a) {
+					continue
+				}
+				out = append(out, a)
 			}
-			if len(a.Windows) > 0 {
-				a.Plan = text(q, "subscriptionType")
-				return []Account{a}, true
+			if len(out) > 0 {
+				return out, true
 			}
-			if len(noted) > 0 { // the vendor gave no answer: the older numbers, dated
-				a.Windows, a.AsOf = noted, at.UTC().Format(time.RFC3339)
-				return []Account{a}, true
-			}
-			return nil, false
+			return nil, ok
 		},
 	}
+}
+
+func readDefaultClaude(ctx context.Context, confPath string, signedIn func() bool, live func(ctx context.Context) *jsonx.Object, refresh bool) (Account, bool, bool) {
+	data, _ := os.ReadFile(confPath)
+	v, _ := jsonx.Parse(data)
+	conf := obj(v)
+	var login *jsonx.Object
+	if conf != nil {
+		login = obj(conf.Val("oauthAccount"))
+	}
+	if login == nil && (signedIn == nil || !signedIn()) {
+		return Account{}, false, true
+	}
+	a := Account{Provider: "claude", Name: "Claude Code", own: true, Account: text(login, "emailAddress")}
+	noted, at := claudeNoted(conf)
+	if !refresh && len(noted) > 0 && time.Since(at) < claudeFresh {
+		a.Windows = noted
+		return a, true, true
+	}
+	var q *jsonx.Object
+	if live != nil && (refresh || time.Since(modTime(confPath)) < claudeInUse) {
+		q = live(ctx)
+	}
+	for _, k := range [][2]string{{"fiveHour", "5 hours"}, {"sevenDay", "7 days"}, {"sevenDayOpus", "7 days · Opus"}, {"sevenDaySonnet", "7 days · Sonnet"}} {
+		var w *jsonx.Object
+		if q != nil {
+			w = obj(q.Val(k[0]))
+		}
+		if used, ok := num(w, "utilization"); ok {
+			a.Windows = append(a.Windows, Window{Name: k[1], Used: used, ResetsAt: text(w, "resetsAt")})
+		}
+	}
+	if len(a.Windows) > 0 {
+		a.Plan = text(q, "subscriptionType")
+		return a, true, true
+	}
+	if len(noted) > 0 { // the vendor gave no answer: the older numbers, dated
+		a.Windows, a.AsOf = noted, at.UTC().Format(time.RFC3339)
+		return a, true, true
+	}
+	return Account{}, false, false
+}
+
+func readExtraClaude(dir string) (Account, bool) {
+	data, err := os.ReadFile(filepath.Join(dir, ".claude.json"))
+	if err != nil {
+		return Account{}, false
+	}
+	v, _ := jsonx.Parse(data)
+	conf := obj(v)
+	if conf == nil {
+		return Account{}, false
+	}
+	noted, at := claudeNoted(conf)
+	if len(noted) == 0 {
+		return Account{}, false
+	}
+	login := obj(conf.Val("oauthAccount"))
+	a := Account{Provider: "claude", Name: "Claude Code", own: true, Account: text(login, "emailAddress"), Windows: noted}
+	if !at.IsZero() && time.Since(at) >= claudeFresh {
+		a.AsOf = at.UTC().Format(time.RFC3339)
+	}
+	return a, true
+}
+
+func claudeDuplicate(existing []Account, cand Account) bool {
+	for _, o := range existing {
+		if cand.Account != "" && strings.EqualFold(o.Account, cand.Account) {
+			return true
+		}
+		if cand.Account == "" && o.Account == "" && resetTogether(o, cand) {
+			return true
+		}
+	}
+	return false
 }
 
 // claudeNoted is cachedUsageUtilization of ~/.claude.json, where Claude Code
